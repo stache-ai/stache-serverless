@@ -120,6 +120,14 @@ Parameters:
     Type: String
     Description: ACM certificate ARN for custom domain (required if AppDomain is set)
     Default: ""
+  ClientAccountUrl:
+    Type: String
+    Description: >-
+      Optional https page where users create or manage their account/workspace
+      (e.g. a hosted signup portal). Advertised to native apps by GET
+      /api/client-config as account_url, so a signed-in user with no workspace
+      can be sent there. Empty = not advertised.
+    Default: ''
   CognitoCustomDomain:
     Type: String
     Description: >-
@@ -197,6 +205,7 @@ Parameters:
 Conditions:
   UseCustomDomain: !Not [!Equals [!Ref AppDomain, ""]]
   UseCognitoCustomDomain: !Not [!Equals [!Ref CognitoCustomDomain, ""]]
+  HasClientAccountUrl: !Not [!Equals [!Ref ClientAccountUrl, ""]]
   HasEnterpriseLayer: !Not [!Equals [!Ref EnterpriseLayerArn, ""]]
   UseAdminPasswordAuth: !Equals [!Ref EnableAdminPasswordAuth, "true"]
   UseCloudFrontFrontend: !Equals [!Ref FrontendHosting, "cloudfront"]
@@ -595,6 +604,34 @@ Resources:
       Domain: !Sub '${AWS::StackName}-${AWS::AccountId}'
       UserPoolId: !Ref UserPool
 
+  # Native app client (Stache for Android). Separate from UserPoolClient on purpose:
+  # that web client allows the implicit flow, and a custom-scheme callback on it
+  # would let any app claiming stache:// take tokens without PKCE. Public client,
+  # code + PKCE only, custom-scheme redirects only.
+  MobileUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub '${AWS::StackName}-mobile'
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_REFRESH_TOKEN_AUTH
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows:
+        - code
+      AllowedOAuthScopes:
+        - email
+        - openid
+        - profile
+      CallbackURLs:
+        - 'stache://auth'
+      LogoutURLs:
+        - 'stache://logout'
+      SupportedIdentityProviders:
+        - COGNITO
+      EnableTokenRevocation: true
+      PreventUserExistenceErrors: ENABLED
+
   # Optional custom Cognito hosted-UI domain, created ALONGSIDE the prefix domain
   # above (a user pool holds both a prefix and a custom domain at once). Only the
   # hosted-UI OAuth endpoints move to this name; the JWT issuer is unchanged, so
@@ -672,6 +709,15 @@ Resources:
           # Phase 3 - hand out presigned PUT URLs for large/mobile uploads.
           # S3CrudPolicy on OriginalsBucket (below) grants the s3:PutObject needed to sign.
           INGEST_INTAKE_PROVIDER: s3presign
+          # Public discovery for native clients (GET /api/client-config, no auth).
+          # Not secrets: the same kind of values the web app ships in /config.json.
+          CLIENT_AUTH_PROVIDER: cognito
+          CLIENT_COGNITO_CLIENT_ID: !Ref MobileUserPoolClient
+          CLIENT_COGNITO_DOMAIN: !If
+            - UseCognitoCustomDomain
+            - !Ref CognitoCustomDomain
+            - !Sub '${AWS::StackName}-${AWS::AccountId}.auth.${AWS::Region}.amazoncognito.com'
+          CLIENT_ACCOUNT_URL: !If [HasClientAccountUrl, !Ref ClientAccountUrl, !Ref 'AWS::NoValue']
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref NamespaceTable
@@ -720,6 +766,15 @@ Resources:
           Type: HttpApi
           Properties:
             Path: /ping
+            Method: GET
+            ApiId: !Ref StacheHttpApi
+            Auth:
+              Authorizer: NONE
+        # Native-client discovery: must be readable before sign-in
+        ClientConfig:
+          Type: HttpApi
+          Properties:
+            Path: /api/client-config
             Method: GET
             ApiId: !Ref StacheHttpApi
             Auth:
@@ -1220,6 +1275,7 @@ Resources:
               Audience:
                 - !Ref UserPoolClient
                 - !Ref StacheToolsClient
+                - !Ref MobileUserPoolClient
 
 Outputs:
   StacheLayerArn:
@@ -1277,6 +1333,10 @@ Outputs:
   UserPoolClientId:
     Description: Cognito User Pool Client ID (for frontend)
     Value: !Ref UserPoolClient
+
+  MobileUserPoolClientId:
+    Description: Cognito app client ID for native apps (advertised by GET /api/client-config)
+    Value: !Ref MobileUserPoolClient
 
   # stache-tools machine-to-machine client outputs
   StacheToolsClientId:
