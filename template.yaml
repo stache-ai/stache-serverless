@@ -737,6 +737,13 @@ Resources:
                 - bedrock:InvokeModelWithResponseStream
                 - bedrock:Converse
               Resource: '*'
+            # Model picker: list this account's callable chat models (read-only).
+            - Effect: Allow
+              Action:
+                - bedrock:ListFoundationModels
+                - bedrock:ListInferenceProfiles
+                - bedrock:GetFoundationModelAvailability
+              Resource: '*'
             # Marketplace permissions for Bedrock model access
             - Effect: Allow
               Action:
