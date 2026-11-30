@@ -425,6 +425,14 @@ build_sam_params() {
         params="$params AdditionalFrontendOrigin=$additional_origin"
         print_success "Additional frontend origin: $additional_origin" >&2
     fi
+    # Account/signup page advertised to native apps (GET /api/client-config).
+    # Sticky, so a redeploy never drops it.
+    local client_account_url
+    client_account_url=$(resolve_sticky_param "ClientAccountUrl" "${STACHE_CLIENT_ACCOUNT_URL:-}")
+    if [[ -n "$client_account_url" ]]; then
+        params="$params ClientAccountUrl=$client_account_url"
+        print_success "Client account URL: $client_account_url" >&2
+    fi
 
     # Check for an enterprise stack and attach its extension layer if present.
     #
@@ -542,6 +550,8 @@ get_extension_api_url() {
 get_frontend_config() {
     USER_POOL_ID=$(get_stack_output "$STACK_NAME" "UserPoolId")
     USER_POOL_CLIENT_ID=$(get_stack_output "$STACK_NAME" "UserPoolClientId")
+    MOBILE_USER_POOL_CLIENT_ID=$(get_stack_output "$STACK_NAME" "MobileUserPoolClientId")
+    [[ "$MOBILE_USER_POOL_CLIENT_ID" == "None" ]] && MOBILE_USER_POOL_CLIENT_ID=""
     COGNITO_DOMAIN=$(get_stack_output "$STACK_NAME" "UserPoolDomain")
     COGNITO_CUSTOM_DOMAIN_NAME=$(get_stack_output "$STACK_NAME" "CognitoCustomDomainName")
     COGNITO_CUSTOM_DOMAIN_TARGET=$(get_stack_output "$STACK_NAME" "CognitoCustomDomainTarget")
@@ -613,13 +623,30 @@ deploy_frontend() {
         }' > "$frontend_dir/config.json"
     print_success "Generated runtime config.json"
 
+    # Native-app discovery on the frontend host: the API is on another host, so
+    # serve the API's own GET /api/client-config here with api_url pointing at
+    # it. Users can then give the app the same address they use in a browser.
+    # The API is the single source of truth; skipped if it predates the route.
+    local client_config=""
+    rm -rf "$frontend_dir/api"
+    if client_config=$(curl -fsS --max-time 15 "${API_URL%/}/api/client-config" 2>/dev/null) \
+        && client_config=$(printf '%s' "$client_config" \
+            | jq -e --arg api "$API_URL" 'select(.schema == 1) | .api_url = $api' 2>/dev/null); then
+        mkdir -p "$frontend_dir/api"
+        printf '%s\n' "$client_config" > "$frontend_dir/api/client-config"
+        print_success "Generated /api/client-config for native apps"
+    else
+        print_warning "API has no /api/client-config yet; native-app discovery not published"
+    fi
+
     # Sync with cache headers
     aws s3 sync "$frontend_dir" "s3://$FRONTEND_BUCKET/" \
         --delete \
         --cache-control "max-age=31536000,public" \
         --exclude "index.html" \
         --exclude "*.json" \
-        --exclude "graph/*"
+        --exclude "graph/*" \
+        --exclude "api/*"
 
     # Upload index.html with no-cache
     aws s3 cp "$frontend_dir/index.html" "s3://$FRONTEND_BUCKET/index.html" \
@@ -628,6 +655,13 @@ deploy_frontend() {
     # Upload config.json with no-cache (runtime configuration)
     aws s3 cp "$frontend_dir/config.json" "s3://$FRONTEND_BUCKET/config.json" \
         --cache-control "no-cache,no-store,must-revalidate"
+
+    # Native-app discovery (short cache, like the API route's own header)
+    if [[ -f "$frontend_dir/api/client-config" ]]; then
+        aws s3 cp "$frontend_dir/api/client-config" "s3://$FRONTEND_BUCKET/api/client-config" \
+            --content-type "application/json" \
+            --cache-control "public,max-age=300"
+    fi
 
     # Upload any other JSON files with no-cache
     find "$frontend_dir" -name "*.json" ! -name "config.json" -exec aws s3 cp {} "s3://$FRONTEND_BUCKET/" \
@@ -694,6 +728,9 @@ COGNITO_DOMAIN=$COGNITO_DOMAIN
 COGNITO_REGION=$AWS_REGION
 API_URL=$API_URL
 ENTERPRISE_API_URL=${ENTERPRISE_API_URL:-}
+#
+# Native-app discovery (static /api/client-config on the frontend host):
+MOBILE_COGNITO_CLIENT_ID=${MOBILE_USER_POOL_CLIENT_ID:-}
 #
 # Do NOT set a Cognito redirect URI: the app uses its serving origin, which must
 # be one of the registered origins above.
