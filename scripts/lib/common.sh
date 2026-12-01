@@ -46,8 +46,17 @@ derive_stack_names() {
 # Update prefix and re-derive stack names
 set_prefix() {
     RESOURCE_PREFIX="$1"
+    # Re-derive from the new prefix unless the caller set the name explicitly.
+    # (Without this, --prefix kept the name derived from the default prefix,
+    # "stache-serverless", and targeted the wrong stack.)
+    [[ -n "$_STACK_NAME_FROM_ENV" ]] || unset STACK_NAME
+    [[ -n "$_CERT_STACK_NAME_FROM_ENV" ]] || unset CERT_STACK_NAME
     derive_stack_names
 }
+
+# Names given in the environment always win over the prefix-derived default.
+_STACK_NAME_FROM_ENV="${STACK_NAME:-}"
+_CERT_STACK_NAME_FROM_ENV="${CERT_STACK_NAME:-}"
 
 # Initialize with current prefix
 derive_stack_names
@@ -432,6 +441,17 @@ build_sam_params() {
     if [[ -n "$client_account_url" ]]; then
         params="$params ClientAccountUrl=$client_account_url"
         print_success "Client account URL: $client_account_url" >&2
+    fi
+    # Cognito email through SES (verification codes, invitations). Sticky: a
+    # redeploy that omits these must not fall back to Cognito's own sender,
+    # which is capped at 50 emails a day.
+    local ses_identity ses_from
+    ses_identity=$(resolve_sticky_param "CognitoSesIdentity" "${STACHE_COGNITO_SES_IDENTITY:-}")
+    ses_from=$(resolve_sticky_param "CognitoEmailFrom" "${STACHE_COGNITO_EMAIL_FROM:-}")
+    if [[ -n "$ses_identity" ]]; then
+        params="$params CognitoSesIdentity=$ses_identity"
+        [[ -n "$ses_from" ]] && params="$params CognitoEmailFrom=$ses_from"
+        print_success "Cognito email via SES: ${ses_from:-no-reply@$ses_identity} ($ses_identity)" >&2
     fi
 
     # Check for an enterprise stack and attach its extension layer if present.
