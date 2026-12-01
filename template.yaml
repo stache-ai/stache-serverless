@@ -120,6 +120,19 @@ Parameters:
     Type: String
     Description: ACM certificate ARN for custom domain (required if AppDomain is set)
     Default: ""
+  CognitoSesIdentity:
+    Type: String
+    Description: >-
+      Verified SES domain identity in this account and region (e.g.
+      example.com) that Cognito sends its email through. The account needs
+      SES production access. Empty = Cognito's own sender (50 emails a day).
+    Default: ''
+  CognitoEmailFrom:
+    Type: String
+    Description: >-
+      From address for Cognito email when CognitoSesIdentity is set. Empty =
+      no-reply@<CognitoSesIdentity>.
+    Default: ''
   ClientAccountUrl:
     Type: String
     Description: >-
@@ -206,6 +219,8 @@ Conditions:
   UseCustomDomain: !Not [!Equals [!Ref AppDomain, ""]]
   UseCognitoCustomDomain: !Not [!Equals [!Ref CognitoCustomDomain, ""]]
   HasClientAccountUrl: !Not [!Equals [!Ref ClientAccountUrl, ""]]
+  UseSesEmail: !Not [!Equals [!Ref CognitoSesIdentity, ""]]
+  HasCognitoEmailFrom: !Not [!Equals [!Ref CognitoEmailFrom, ""]]
   HasEnterpriseLayer: !Not [!Equals [!Ref EnterpriseLayerArn, ""]]
   UseAdminPasswordAuth: !Equals [!Ref EnableAdminPasswordAuth, "true"]
   UseCloudFrontFrontend: !Equals [!Ref FrontendHosting, "cloudfront"]
@@ -542,6 +557,15 @@ Resources:
         AllowAdminCreateUserOnly: true
       AutoVerifiedAttributes:
         - email
+      EmailConfiguration: !If
+        - UseSesEmail
+        - EmailSendingAccount: DEVELOPER
+          SourceArn: !Sub 'arn:aws:ses:${AWS::Region}:${AWS::AccountId}:identity/${CognitoSesIdentity}'
+          From: !If
+            - HasCognitoEmailFrom
+            - !Ref CognitoEmailFrom
+            - !Sub 'no-reply@${CognitoSesIdentity}'
+        - EmailSendingAccount: COGNITO_DEFAULT
       UsernameAttributes:
         - email
       Policies:
