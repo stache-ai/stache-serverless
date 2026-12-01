@@ -215,6 +215,51 @@ Parameters:
       - "true"
       - "false"
     Default: "false"
+  EnableRemoteMcp:
+    Type: String
+    Description: >-
+      Deploy the remote MCP endpoint (Streamable HTTP + OAuth) so MCP clients
+      such as Claude Code or Claude custom connectors can use Stache with each
+      user's own Cognito login. Creates a public Cognito app client, a small
+      Lambda, and its own HTTP API. Tool calls are forwarded to this stack's
+      API with the caller's token, so all API authorization applies.
+    AllowedValues:
+      - "true"
+      - "false"
+    Default: "false"
+  McpDomain:
+    Type: String
+    Description: >-
+      Optional custom domain for the MCP endpoint (e.g. mcp.example.com).
+      Requires McpCertificateArn (regional, same region). Empty = use the
+      execute-api URL.
+    Default: ''
+  McpCertificateArn:
+    Type: String
+    Description: ACM certificate ARN (this region) for McpDomain.
+    Default: ''
+  McpAuthMode:
+    Type: String
+    Description: >-
+      facade (default): the MCP endpoint publishes its own OAuth metadata and a
+      /register shim pointing at the Cognito hosted UI, so MCP clients sign in
+      with zero configuration. cognito: point clients at the Cognito issuer
+      directly (no dynamic registration; users paste McpClientId).
+    AllowedValues:
+      - facade
+      - cognito
+    Default: facade
+  McpAllowedOrigins:
+    Type: String
+    Description: Comma-separated Origin header values the MCP endpoint accepts.
+    Default: ''
+  McpOriginMode:
+    Type: String
+    Description: log (accept unknown Origins, log them) or enforce (403 them).
+    AllowedValues:
+      - log
+      - enforce
+    Default: log
 Conditions:
   UseCustomDomain: !Not [!Equals [!Ref AppDomain, ""]]
   UseCognitoCustomDomain: !Not [!Equals [!Ref CognitoCustomDomain, ""]]
@@ -227,6 +272,10 @@ Conditions:
   HasAdditionalFrontendOrigin: !And
     - !Not [!Equals [!Ref AdditionalFrontendOrigin, ""]]
     - !Not [!Equals [!Ref AdditionalFrontendOrigin, "none"]]
+  UseRemoteMcp: !Equals [!Ref EnableRemoteMcp, "true"]
+  UseMcpDomain: !And
+    - !Condition UseRemoteMcp
+    - !Not [!Equals [!Ref McpDomain, ""]]
 
 Rules:
   ExternalFrontendNeedsAppDomain:
@@ -1267,6 +1316,176 @@ Resources:
         - Name: FunctionName
           Value: !Ref AgentCoreFunction
 
+  # ---------------------------------------------------------------------------
+  # Remote MCP endpoint (EnableRemoteMcp=true)
+  # ---------------------------------------------------------------------------
+  # Public PKCE client used by MCP clients (Claude custom connectors, Claude
+  # Code). Its access tokens carry client_id = this client and no aud, so it is
+  # added to the core API authorizer's Audience below (and to the enterprise
+  # COGNITO_ALLOWED_AUDIENCES by its deploy script). Loopback callbacks match
+  # any port in Cognito, which is what CLI clients use.
+  McpUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Condition: UseRemoteMcp
+    Properties:
+      ClientName: !Sub '${AWS::StackName}-mcp'
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows:
+        - code
+      AllowedOAuthScopes:
+        - email
+        - openid
+        - profile
+      CallbackURLs:
+        - 'https://claude.ai/api/mcp/auth_callback'
+        - 'https://claude.com/api/mcp/auth_callback'
+        - 'http://localhost/callback'
+        - 'http://127.0.0.1/callback'
+      SupportedIdentityProviders:
+        - COGNITO
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+      EnableTokenRevocation: true
+      PreventUserExistenceErrors: ENABLED
+      RefreshTokenRotation:
+        Feature: ENABLED
+        RetryGracePeriodSeconds: 30
+
+  McpFunction:
+    Type: AWS::Serverless::Function
+    Condition: UseRemoteMcp
+    Properties:
+      FunctionName: !Sub '${ResourcePrefix}-mcp'
+      Description: Remote MCP endpoint (forwards tool calls to the core API with the caller's token)
+      CodeUri: src/mcp_server/
+      Handler: handler.handler
+      MemorySize: 1024
+      Timeout: 30
+      Environment:
+        Variables:
+          MCP_USER_POOL_ID: !Ref UserPool
+          MCP_CLIENT_ID: !Ref McpUserPoolClient
+          MCP_COGNITO_DOMAIN: !If
+            - UseCognitoCustomDomain
+            - !Ref CognitoCustomDomain
+            - !Sub '${UserPoolDomain}.auth.${AWS::Region}.amazoncognito.com'
+          CORE_API_URL: !Sub 'https://${StacheHttpApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/'
+          MCP_PUBLIC_BASE_URL: !If [UseMcpDomain, !Sub 'https://${McpDomain}', '']
+          MCP_AUTH_MODE: !Ref McpAuthMode
+          MCP_ALLOWED_ORIGINS: !Ref McpAllowedOrigins
+          MCP_ORIGIN_MODE: !Ref McpOriginMode
+          MCP_SIGNUP_URL: !If [HasClientAccountUrl, !Ref ClientAccountUrl, '']
+
+  # Separate HTTP API with NO authorizer: the function itself must answer a
+  # missing/invalid token with 401 + WWW-Authenticate (resource_metadata), which
+  # is what starts an MCP client's OAuth discovery. Throttled because it is
+  # reachable unauthenticated.
+  McpHttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Condition: UseRemoteMcp
+    Properties:
+      Name: !Sub '${ResourcePrefix}-mcp'
+      Description: Stache remote MCP endpoint
+      ProtocolType: HTTP
+
+  McpIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Condition: UseRemoteMcp
+    Properties:
+      ApiId: !Ref McpHttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt McpFunction.Arn
+      PayloadFormatVersion: '2.0'
+      TimeoutInMillis: 30000
+
+  McpRouteMcp:
+    Type: AWS::ApiGatewayV2::Route
+    Condition: UseRemoteMcp
+    Properties:
+      ApiId: !Ref McpHttpApi
+      RouteKey: ANY /mcp
+      Target: !Sub 'integrations/${McpIntegration}'
+
+  McpRouteWellKnown:
+    Type: AWS::ApiGatewayV2::Route
+    Condition: UseRemoteMcp
+    Properties:
+      ApiId: !Ref McpHttpApi
+      RouteKey: GET /.well-known/{proxy+}
+      Target: !Sub 'integrations/${McpIntegration}'
+
+  McpRouteRegister:
+    Type: AWS::ApiGatewayV2::Route
+    Condition: UseRemoteMcp
+    Properties:
+      ApiId: !Ref McpHttpApi
+      RouteKey: POST /register
+      Target: !Sub 'integrations/${McpIntegration}'
+
+  McpStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Condition: UseRemoteMcp
+    Properties:
+      ApiId: !Ref McpHttpApi
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+
+  McpInvokePermission:
+    Type: AWS::Lambda::Permission
+    Condition: UseRemoteMcp
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref McpFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${McpHttpApi}/*'
+
+  # Optional custom domain (raw resources: SAM's HttpApi Domain can't be conditional).
+  McpApiDomain:
+    Type: AWS::ApiGatewayV2::DomainName
+    Condition: UseMcpDomain
+    Properties:
+      DomainName: !Ref McpDomain
+      DomainNameConfigurations:
+        - CertificateArn: !Ref McpCertificateArn
+          EndpointType: REGIONAL
+          SecurityPolicy: TLS_1_2
+
+  McpApiMapping:
+    Type: AWS::ApiGatewayV2::ApiMapping
+    Condition: UseMcpDomain
+    Properties:
+      DomainName: !Ref McpApiDomain
+      ApiId: !Ref McpHttpApi
+      Stage: !Ref McpStage
+
+  McpErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: UseRemoteMcp
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-mcp-errors'
+      AlarmDescription: Alert when the remote MCP Lambda has errors
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref McpFunction
+
   # HTTP API Gateway with Cognito JWT Authorizer
   # Why HTTP API: Supports both ID tokens (web frontend) and access tokens (M2M clients)
   # with JWT validation that accepts either 'aud' (ID tokens) or 'client_id' (access tokens)
@@ -1307,6 +1526,7 @@ Resources:
                 - !Ref UserPoolClient
                 - !Ref StacheToolsClient
                 - !Ref MobileUserPoolClient
+                - !If [UseRemoteMcp, !Ref McpUserPoolClient, !Ref AWS::NoValue]
 
 Outputs:
   StacheLayerArn:
@@ -1402,6 +1622,25 @@ Outputs:
       - UseCognitoCustomDomain
       - !GetAtt UserPoolCustomDomain.CloudFrontDistribution
       - ''
+
+  # Remote MCP outputs
+  McpUrl:
+    Condition: UseRemoteMcp
+    Description: Remote MCP endpoint URL to give MCP clients
+    Value: !If
+      - UseMcpDomain
+      - !Sub 'https://${McpDomain}/mcp'
+      - !Sub 'https://${McpHttpApi}.execute-api.${AWS::Region}.amazonaws.com/mcp'
+
+  McpClientId:
+    Condition: UseRemoteMcp
+    Description: Public Cognito app client used by MCP clients (an accepted API audience)
+    Value: !Ref McpUserPoolClient
+
+  McpDomainTarget:
+    Condition: UseMcpDomain
+    Description: Regional target for the McpDomain DNS CNAME
+    Value: !GetAtt McpApiDomain.RegionalDomainName
 
   # AgentCore outputs
   AgentCoreFunctionArn:

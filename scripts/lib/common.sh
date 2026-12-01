@@ -454,6 +454,45 @@ build_sam_params() {
         print_success "Cognito email via SES: ${ses_from:-no-reply@$ses_identity} ($ses_identity)" >&2
     fi
 
+    # Remote MCP endpoint. Sticky: a redeploy that omits these must not tear the
+    # endpoint (and its Cognito client, which connected MCP clients hold) down.
+    local mcp_enabled mcp_domain mcp_cert mcp_auth_mode mcp_origins mcp_origin_mode
+    mcp_enabled=$(resolve_sticky_param "EnableRemoteMcp" "${STACHE_ENABLE_REMOTE_MCP:-}")
+    mcp_enabled=$(echo "$mcp_enabled" | tr '[:upper:]' '[:lower:]')
+    case "$mcp_enabled" in
+        ""|true|false) ;;
+        *)
+            # Refuse rather than fall through to the template default (false):
+            # that would delete the MCP Cognito client and strand every
+            # connected MCP client holding its id.
+            print_error "STACHE_ENABLE_REMOTE_MCP must be 'true' or 'false' (got '$mcp_enabled')" >&2
+            return 1
+            ;;
+    esac
+    if [[ "$mcp_enabled" == "false" ]]; then
+        params="$params EnableRemoteMcp=false"
+    elif [[ "$mcp_enabled" == "true" ]]; then
+        params="$params EnableRemoteMcp=true"
+        mcp_domain=$(resolve_sticky_param "McpDomain" "${STACHE_MCP_DOMAIN:-}")
+        mcp_cert=$(resolve_sticky_param "McpCertificateArn" "${STACHE_MCP_CERTIFICATE_ARN:-}")
+        mcp_auth_mode=$(resolve_sticky_param "McpAuthMode" "${STACHE_MCP_AUTH_MODE:-}")
+        mcp_origins=$(resolve_sticky_param "McpAllowedOrigins" "${STACHE_MCP_ALLOWED_ORIGINS:-}")
+        mcp_origin_mode=$(resolve_sticky_param "McpOriginMode" "${STACHE_MCP_ORIGIN_MODE:-}")
+        if [[ -n "$mcp_domain" ]]; then
+            if [[ -z "$mcp_cert" ]]; then
+                print_error "McpDomain=$mcp_domain needs STACHE_MCP_CERTIFICATE_ARN (regional ACM cert)" >&2
+                return 1
+            fi
+            params="$params McpDomain=$mcp_domain McpCertificateArn=$mcp_cert"
+        fi
+        [[ -n "$mcp_auth_mode" ]] && params="$params McpAuthMode=$mcp_auth_mode"
+        # The params string is space-separated, so the comma-separated origin
+        # list must not contain spaces.
+        [[ -n "$mcp_origins" ]] && params="$params McpAllowedOrigins=$mcp_origins"
+        [[ -n "$mcp_origin_mode" ]] && params="$params McpOriginMode=$mcp_origin_mode"
+        print_success "Remote MCP endpoint enabled${mcp_domain:+ at https://$mcp_domain/mcp}" >&2
+    fi
+
     # Check for an enterprise stack and attach its extension layer if present.
     #
     # We consume EnterpriseSlimLayerArn -- the layer deduplicated against the
