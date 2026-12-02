@@ -215,6 +215,32 @@ Parameters:
       - "true"
       - "false"
     Default: "false"
+  SelfSignup:
+    Type: String
+    Description: >-
+      true lets anyone create an account on the hosted UI (password or a
+      federated provider); false (default) allows only admin-created users.
+      Hosted products that gate access elsewhere (invite list, signup caps)
+      set true.
+    AllowedValues: ["true", "false"]
+    Default: "false"
+  CognitoDomainPrefix:
+    Type: String
+    Description: >-
+      Prefix for the Cognito prefix domain (<prefix>.auth.<region>.amazoncognito.com).
+      Empty = <stack name>-<account id>. Prefix domains are global, so a pool
+      REPLACEMENT needs a new value here (the retained old pool still holds the old one).
+    Default: ''
+  GoogleOAuthSecretName:
+    Type: String
+    Description: >-
+      Secrets Manager secret (JSON with client_id and client_secret) for a
+      Google OAuth web client. Set = adds a "Google" sign-in provider to the
+      pool and to the web, mobile and MCP clients. The Google client's
+      redirect URI must be https://<hosted UI domain>/oauth2/idpresponse.
+      Requires a MUTABLE email attribute (Cognito re-applies mapped attributes
+      on every federated sign-in). Empty = no Google sign-in.
+    Default: ''
   EnableRemoteMcp:
     Type: String
     Description: >-
@@ -262,7 +288,11 @@ Parameters:
     Default: log
 Conditions:
   UseCustomDomain: !Not [!Equals [!Ref AppDomain, ""]]
-  UseCognitoCustomDomain: !Not [!Equals [!Ref CognitoCustomDomain, ""]]
+  # "none" turns an existing custom domain OFF: SAM re-uses a parameter's
+  # previous value when it isn't passed, and can't pass an empty string.
+  UseCognitoCustomDomain: !And
+    - !Not [!Equals [!Ref CognitoCustomDomain, ""]]
+    - !Not [!Equals [!Ref CognitoCustomDomain, "none"]]
   HasClientAccountUrl: !Not [!Equals [!Ref ClientAccountUrl, ""]]
   UseSesEmail: !Not [!Equals [!Ref CognitoSesIdentity, ""]]
   HasCognitoEmailFrom: !Not [!Equals [!Ref CognitoEmailFrom, ""]]
@@ -273,6 +303,9 @@ Conditions:
     - !Not [!Equals [!Ref AdditionalFrontendOrigin, ""]]
     - !Not [!Equals [!Ref AdditionalFrontendOrigin, "none"]]
   UseRemoteMcp: !Equals [!Ref EnableRemoteMcp, "true"]
+  UseSelfSignup: !Equals [!Ref SelfSignup, "true"]
+  HasCognitoDomainPrefix: !Not [!Equals [!Ref CognitoDomainPrefix, ""]]
+  UseGoogleLogin: !Not [!Equals [!Ref GoogleOAuthSecretName, ""]]
   UseMcpDomain: !And
     - !Condition UseRemoteMcp
     - !Not [!Equals [!Ref McpDomain, ""]]
@@ -589,21 +622,32 @@ Resources:
             ProjectionType: ALL
 
   # Cognito User Pool for authentication
-  UserPool:
+  UserPoolV2:
     Type: AWS::Cognito::UserPool
-    # The pool holds every user account; losing it is unrecoverable. Several of
-    # the properties below are immutable in Cognito (UsernameAttributes, Schema
-    # -- which is where the custom attributes live), so an innocuous-looking
-    # edit makes CloudFormation REPLACE the pool. Retain covers both ways that
-    # goes wrong: DeletionPolicy for a stack delete/rollback, UpdateReplacePolicy
-    # for a replacement. Without the latter a replacement deletes the old pool
-    # and every user in it. Retain orphans the pool instead -- recoverable.
+    # The pool holds every user account; losing it is unrecoverable.
+    #
+    # Logical ID "V2": CloudFormation updates every UserPool property in place,
+    # and Cognito rejects changes to an existing schema attribute or
+    # username/case settings -- so the ONLY way to get a pool with different
+    # immutable settings is a new logical ID. The previous "UserPool" (email
+    # Mutable:false, which breaks federated sign-in) left the template and is
+    # kept by its Retain policies; delete it by hand once nothing needs it.
+    # Retain + DeletionProtection here keep this pool safe the same way.
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
-      UserPoolName: !Sub '${AWS::StackName}-users'
+      UserPoolName: !Sub '${AWS::StackName}-users-v2'
+      DeletionProtection: ACTIVE
+      # Set once at creation and immutable afterwards.
+      UsernameConfiguration:
+        CaseSensitive: false
+      # Email is mutable (federated sign-in needs that), so a user changing it
+      # must verify the new address before it replaces the old one.
+      UserAttributeUpdateSettings:
+        AttributesRequireVerificationBeforeUpdate:
+          - email
       AdminCreateUserConfig:
-        AllowAdminCreateUserOnly: true
+        AllowAdminCreateUserOnly: !If [UseSelfSignup, false, true]
       AutoVerifiedAttributes:
         - email
       EmailConfiguration: !If
@@ -625,17 +669,44 @@ Resources:
           RequireNumbers: true
           RequireSymbols: true
       Schema:
+        # Mutable so federated sign-in works: Cognito re-applies mapped
+        # attributes (email included -- it's required) on EVERY federated
+        # sign-in, and an immutable email fails all but the first with
+        # "user.email: Attribute cannot be updated". Immutable once created
+        # (see the logical-ID note above).
         - Name: email
           AttributeDataType: String
           Required: true
-          Mutable: false
+          Mutable: true
+
+  # Google sign-in (GoogleOAuthSecretName). The credentials stay in Secrets
+  # Manager; CloudFormation resolves them at deploy time.
+  GoogleIdentityProvider:
+    Type: AWS::Cognito::UserPoolIdentityProvider
+    Condition: UseGoogleLogin
+    Properties:
+      UserPoolId: !Ref UserPoolV2
+      ProviderName: Google
+      ProviderType: Google
+      ProviderDetails:
+        client_id: !Sub '{{resolve:secretsmanager:${GoogleOAuthSecretName}:SecretString:client_id}}'
+        client_secret: !Sub '{{resolve:secretsmanager:${GoogleOAuthSecretName}:SecretString:client_secret}}'
+        authorize_scopes: openid email profile
+      AttributeMapping:
+        email: email
+        email_verified: email_verified
+        name: name
+        given_name: given_name
+        family_name: family_name
+        picture: picture
+        username: sub
 
   # Cognito User Pool Client (web frontend)
   UserPoolClient:
     Type: AWS::Cognito::UserPoolClient
     Properties:
       ClientName: !Sub '${AWS::StackName}-client'
-      UserPoolId: !Ref UserPool
+      UserPoolId: !Ref UserPoolV2
       GenerateSecret: false
       ExplicitAuthFlows:
         - ALLOW_USER_SRP_AUTH
@@ -669,13 +740,17 @@ Resources:
         - !If [HasAdditionalFrontendOrigin, !Ref AdditionalFrontendOrigin, !Ref AWS::NoValue]
       SupportedIdentityProviders:
         - COGNITO
+        - !If [UseGoogleLogin, !Ref GoogleIdentityProvider, !Ref AWS::NoValue]
 
   # Cognito User Pool Domain
   UserPoolDomain:
     Type: AWS::Cognito::UserPoolDomain
     Properties:
-      Domain: !Sub '${AWS::StackName}-${AWS::AccountId}'
-      UserPoolId: !Ref UserPool
+      Domain: !If
+        - HasCognitoDomainPrefix
+        - !Ref CognitoDomainPrefix
+        - !Sub '${AWS::StackName}-${AWS::AccountId}'
+      UserPoolId: !Ref UserPoolV2
 
   # Native app client (Stache for Android). Separate from UserPoolClient on purpose:
   # that web client allows the implicit flow, and a custom-scheme callback on it
@@ -685,7 +760,7 @@ Resources:
     Type: AWS::Cognito::UserPoolClient
     Properties:
       ClientName: !Sub '${AWS::StackName}-mobile'
-      UserPoolId: !Ref UserPool
+      UserPoolId: !Ref UserPoolV2
       GenerateSecret: false
       ExplicitAuthFlows:
         - ALLOW_REFRESH_TOKEN_AUTH
@@ -702,6 +777,7 @@ Resources:
         - 'stache://logout'
       SupportedIdentityProviders:
         - COGNITO
+        - !If [UseGoogleLogin, !Ref GoogleIdentityProvider, !Ref AWS::NoValue]
       EnableTokenRevocation: true
       PreventUserExistenceErrors: ENABLED
 
@@ -717,7 +793,7 @@ Resources:
     Condition: UseCognitoCustomDomain
     Properties:
       Domain: !Ref CognitoCustomDomain
-      UserPoolId: !Ref UserPool
+      UserPoolId: !Ref UserPoolV2
       CustomDomainConfig:
         CertificateArn: !Ref CognitoCertificateArn
 
@@ -726,7 +802,7 @@ Resources:
   ApiResourceServer:
     Type: AWS::Cognito::UserPoolResourceServer
     Properties:
-      UserPoolId: !Ref UserPool
+      UserPoolId: !Ref UserPoolV2
       Identifier: !Sub '${AWS::StackName}-api'
       Name: Stache API
       Scopes:
@@ -742,7 +818,7 @@ Resources:
     DependsOn: ApiResourceServer
     Properties:
       ClientName: !Sub '${AWS::StackName}-tools'
-      UserPoolId: !Ref UserPool
+      UserPoolId: !Ref UserPoolV2
       GenerateSecret: true
       AllowedOAuthFlowsUserPoolClient: true
       AllowedOAuthFlows:
@@ -1329,7 +1405,7 @@ Resources:
     Condition: UseRemoteMcp
     Properties:
       ClientName: !Sub '${AWS::StackName}-mcp'
-      UserPoolId: !Ref UserPool
+      UserPoolId: !Ref UserPoolV2
       GenerateSecret: false
       AllowedOAuthFlowsUserPoolClient: true
       AllowedOAuthFlows:
@@ -1345,6 +1421,7 @@ Resources:
         - 'http://127.0.0.1/callback'
       SupportedIdentityProviders:
         - COGNITO
+        - !If [UseGoogleLogin, !Ref GoogleIdentityProvider, !Ref AWS::NoValue]
       AccessTokenValidity: 60
       IdTokenValidity: 60
       RefreshTokenValidity: 30
@@ -1370,7 +1447,7 @@ Resources:
       Timeout: 30
       Environment:
         Variables:
-          MCP_USER_POOL_ID: !Ref UserPool
+          MCP_USER_POOL_ID: !Ref UserPoolV2
           MCP_CLIENT_ID: !Ref McpUserPoolClient
           MCP_COGNITO_DOMAIN: !If
             - UseCognitoCustomDomain
@@ -1521,7 +1598,7 @@ Resources:
           CognitoJwtAuthorizer:
             IdentitySource: $request.header.Authorization
             JwtConfiguration:
-              Issuer: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}'
+              Issuer: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPoolV2}'
               Audience:
                 - !Ref UserPoolClient
                 - !Ref StacheToolsClient
@@ -1577,7 +1654,7 @@ Outputs:
 
   UserPoolId:
     Description: Cognito User Pool ID
-    Value: !Ref UserPool
+    Value: !Ref UserPoolV2
     Export:
       Name: !Sub '${AWS::StackName}-UserPoolId'
 
@@ -1622,6 +1699,10 @@ Outputs:
       - UseCognitoCustomDomain
       - !GetAtt UserPoolCustomDomain.CloudFrontDistribution
       - ''
+
+  GoogleLoginEnabled:
+    Description: '"true" when the Google sign-in provider is configured (enterprise reads this for the portal client)'
+    Value: !If [UseGoogleLogin, "true", "false"]
 
   # Remote MCP outputs
   McpUrl:
