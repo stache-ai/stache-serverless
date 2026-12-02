@@ -300,6 +300,26 @@ require_source_build_with_extension() {
     return 1
 }
 
+# A parameter value that may contain spaces (e.g. a From address with a display
+# name, "Stache <no-reply@example.com>"). The parameter string is word-split
+# into sam's arguments, and sam reads each argument as Key=Value up to the
+# first space -- so an unquoted value with a space is silently cut short. Wrap
+# the value in double quotes (sam strips them) and stand in SAM_PARAM_SPACE for
+# its spaces until deploy_sam_stack has split the string.
+SAM_PARAM_SPACE=$'\x1f'
+sam_param_value() {
+    local value="$1"
+    if [[ "$value" == *'"'* || "$value" == *\\* ]]; then
+        print_error "Parameter value may not contain quotes or backslashes: $value" >&2
+        return 1
+    fi
+    if [[ "$value" == *" "* ]]; then
+        printf '"%s"' "${value// /$SAM_PARAM_SPACE}"
+    else
+        printf '%s' "$value"
+    fi
+}
+
 # Build SAM parameter string
 # Writes the parameter string to stdout; all human-facing output goes to stderr
 # because callers capture stdout via $(...).
@@ -452,13 +472,17 @@ build_sam_params() {
     # Cognito email through SES (verification codes, invitations). Sticky: a
     # redeploy that omits these must not fall back to Cognito's own sender,
     # which is capped at 50 emails a day.
-    local ses_identity ses_from
+    local ses_identity ses_from ses_from_label
     ses_identity=$(resolve_sticky_param "CognitoSesIdentity" "${STACHE_COGNITO_SES_IDENTITY:-}")
     ses_from=$(resolve_sticky_param "CognitoEmailFrom" "${STACHE_COGNITO_EMAIL_FROM:-}")
+    ses_from_label=${ses_from:-no-reply@$ses_identity}
     if [[ -n "$ses_identity" ]]; then
         params="$params CognitoSesIdentity=$ses_identity"
-        [[ -n "$ses_from" ]] && params="$params CognitoEmailFrom=$ses_from"
-        print_success "Cognito email via SES: ${ses_from:-no-reply@$ses_identity} ($ses_identity)" >&2
+        if [[ -n "$ses_from" ]]; then
+            ses_from=$(sam_param_value "$ses_from") || return 1
+            params="$params CognitoEmailFrom=$ses_from"
+        fi
+        print_success "Cognito email via SES: $ses_from_label ($ses_identity)" >&2
     fi
 
     # User pool sign-up/sign-in options. Sticky, so a plain redeploy keeps
@@ -578,6 +602,13 @@ deploy_sam_stack() {
     local params
     params=$(build_sam_params) || return 1
 
+    # Split on spaces, then restore the spaces inside values (sam_param_value).
+    local -a overrides=()
+    local token
+    for token in $params; do
+        overrides+=("${token//$SAM_PARAM_SPACE/ }")
+    done
+
     print_header "Deploying to AWS"
     sam deploy \
         --stack-name "$STACK_NAME" \
@@ -586,7 +617,7 @@ deploy_sam_stack() {
         --no-confirm-changeset \
         --no-fail-on-empty-changeset \
         --resolve-s3 \
-        --parameter-overrides $params
+        --parameter-overrides "${overrides[@]}"
 
     print_success "Stack deployed"
 }
