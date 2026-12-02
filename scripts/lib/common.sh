@@ -216,9 +216,16 @@ get_existing_domain_config() {
 
 # Get existing custom Cognito domain config from the main stack. Mirrors
 # get_existing_domain_config so a plain redeploy re-sends CognitoCustomDomain/
-# CognitoCertificateArn rather than reverting them to the template default ""
-# (which would DELETE the custom UserPoolDomain). The flag still wins if set.
+# CognitoCertificateArn. The flag still wins if set; --no-cognito-domain sends
+# "none" (the template's off value) because an omitted parameter keeps its
+# previous value and sam can't pass an empty string.
 get_existing_cognito_domain_config() {
+    if [[ "${NO_COGNITO_DOMAIN:-}" == "true" ]]; then
+        # Explicit "none": an omitted parameter keeps its previous value.
+        COGNITO_CUSTOM_DOMAIN="none"
+        COGNITO_CERT_ARN=""
+        return 0
+    fi
     if stack_exists "$STACK_NAME"; then
         local existing_domain existing_cert
         existing_domain=$(get_stack_parameter "$STACK_NAME" "CognitoCustomDomain")
@@ -452,6 +459,23 @@ build_sam_params() {
         params="$params CognitoSesIdentity=$ses_identity"
         [[ -n "$ses_from" ]] && params="$params CognitoEmailFrom=$ses_from"
         print_success "Cognito email via SES: ${ses_from:-no-reply@$ses_identity} ($ses_identity)" >&2
+    fi
+
+    # User pool sign-up/sign-in options. Sticky, so a plain redeploy keeps
+    # them (each was once applied by hand and silently reverted by deploys).
+    local self_signup domain_prefix google_secret
+    self_signup=$(resolve_sticky_param "SelfSignup" "${STACHE_SELF_SIGNUP:-}")
+    case "$self_signup" in
+        ""|true|false) ;;
+        *) print_error "STACHE_SELF_SIGNUP must be 'true' or 'false'" >&2; return 1 ;;
+    esac
+    [[ -n "$self_signup" ]] && params="$params SelfSignup=$self_signup"
+    domain_prefix=$(resolve_sticky_param "CognitoDomainPrefix" "${STACHE_COGNITO_DOMAIN_PREFIX:-}")
+    [[ -n "$domain_prefix" ]] && params="$params CognitoDomainPrefix=$domain_prefix"
+    google_secret=$(resolve_sticky_param "GoogleOAuthSecretName" "${STACHE_GOOGLE_OAUTH_SECRET_NAME:-}")
+    if [[ -n "$google_secret" ]]; then
+        params="$params GoogleOAuthSecretName=$google_secret"
+        print_success "Google sign-in from secret $google_secret" >&2
     fi
 
     # Remote MCP endpoint. Sticky: a redeploy that omits these must not tear the
