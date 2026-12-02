@@ -13,6 +13,7 @@ set -e
 #                               is unchanged, so the API/authorizers are unaffected. Cert is
 #                               auto-looked-up by name unless --cognito-certificate-arn is given.
 #                               Provisions CloudFront (~15-20 min); the deploy prints the CNAME.
+#   --no-cognito-domain         Drop the custom Cognito domain for this deploy (pool replacement step 1)
 #   --cognito-certificate-arn <arn>  ACM cert (MUST be us-east-1) for --cognito-domain (optional,
 #                               auto-detected from the domain name).
 #   --use-cognito-domain        Build the FRONTEND against the custom Cognito domain instead of the
@@ -157,6 +158,13 @@ while [[ $# -gt 0 ]]; do
         --cognito-certificate-arn)
             COGNITO_CERT_ARN="$2"
             shift 2
+            ;;
+        --no-cognito-domain)
+            # Deliberately drop the custom hosted-UI domain for this deploy
+            # (e.g. step 1 of a user-pool replacement: a custom domain can only
+            # belong to one pool, so it moves in a second deploy).
+            NO_COGNITO_DOMAIN=true
+            shift
             ;;
         --use-cognito-domain)
             USE_COGNITO_DOMAIN=true
@@ -518,6 +526,20 @@ elif [[ "$SKIP_FRONTEND" == false ]]; then
     deploy_frontend "$FRONTEND_DIR/dist"
 else
     print_warning "Skipping frontend deployment"
+fi
+
+# Cognito triggers (pre-token claims, pre-sign-up linking) are attached by the
+# enterprise handoff, not this template, and a CloudFormation update to the
+# pool can clear them. On a hosted deployment that means every tenant request
+# 403s and Google sign-ins create duplicate accounts until the handoff reruns.
+if [[ -n "${USER_POOL_ID:-}" ]]; then
+    TRIGGERS=$(aws cognito-idp describe-user-pool --user-pool-id "$USER_POOL_ID" \
+        --region "$AWS_REGION" --query 'UserPool.LambdaConfig' --output json 2>/dev/null || echo '{}')
+    if ! echo "$TRIGGERS" | jq -e '.PreTokenGenerationConfig.LambdaArn // .PreTokenGeneration' >/dev/null 2>&1; then
+        print_warning "No pre-token-generation trigger on user pool $USER_POOL_ID."
+        print_warning "  Core-only deployment: expected, ignore. Hosted (multi-tenant): run the"
+        print_warning "  enterprise handoff NOW -- every tenant request 403s until it does."
+    fi
 fi
 
 # Summary
